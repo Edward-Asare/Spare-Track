@@ -1,0 +1,55 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Segoe UI", system-ui, sans-serif;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  background-color: var(--color-stone-50);
+  color: var(--color-stone-900);
+}
+
+@media print {
+  body {
+    background-color: #fff;
+  }
+
+  body[data-print-section] .report-section {
+    display: none !important;
+  }
+
+  body[data-print-section='sales-report'] #sales-report,
+  body[data-print-section='debt-report'] #debt-report,
+  body[data-print-section='payment-report'] #payment-report,
+  body[data-print-section='item-sales-report'] #item-sales-report {
+    display: block !important;
+  }
+
+  body:not([data-print-section]) #debt-report,
+  body:not([data-print-section]) #payment-report,
+  body:not([data-print-section]) #item-sales-report {
+    break-before: page;
+  }
+
+  tr {
+    page-break-inside: avoid;
+    page-break-after: auto;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+}
