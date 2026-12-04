@@ -27,6 +27,10 @@ body {
     background-color: #fff;
   }
 
+  body[data-print-section='receipt-print'] > :not(#receipt-print) {
+    display: none !important;
+  }
+
   body[data-print-section] .report-section {
     display: none !important;
   }

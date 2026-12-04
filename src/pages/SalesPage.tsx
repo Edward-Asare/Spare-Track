@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { SaleItemsEditor } from '../components/SaleItemsEditor'
 import { PageHeader } from '../components/PageHeader'
+import { ReceiptModal } from '../components/ReceiptModal'
 import { Button, ButtonLink } from '../components/ui/Button'
 import { Card } from '../components/ui/Card'
 import { Input } from '../components/ui/Input'
@@ -15,6 +16,8 @@ import {
   TableRow,
 } from '../components/ui/Table'
 import { useAuth } from '../hooks/useAuth'
+import { listCustomerPayments, type CustomerPayment } from '../lib/payments'
+import { receiptFromSale, receiptsByPaymentId, type Receipt } from '../lib/receipts'
 import { getSaleErrorMessage } from '../lib/sale-errors'
 import { formatSaleItemLine } from '../lib/sale-items'
 import {
@@ -57,6 +60,8 @@ type Dialog =
   | { type: 'details'; sale: SaleWithCustomer }
   | { type: 'edit'; sale: SaleWithCustomer }
   | { type: 'delete'; sale: SaleWithCustomer }
+  | { type: 'sale-receipt'; sale: SaleWithCustomer }
+  | { type: 'payment-receipt'; sale: SaleWithCustomer; receipt: Receipt }
 
 const STATUS_STYLES: Record<PaymentStatus, string> = {
   paid: 'bg-emerald-50 text-emerald-800',
@@ -240,16 +245,33 @@ export function SalesPage() {
               onView={(sale) => setDialog({ type: 'details', sale })}
               onEdit={(sale) => setDialog({ type: 'edit', sale })}
               onDelete={(sale) => setDialog({ type: 'delete', sale })}
+              onReceipt={(sale) => setDialog({ type: 'sale-receipt', sale })}
             />
           ) : null}
         </div>
       )}
 
-      {dialog.type === 'details' ? (
+      {dialog.type === 'details' && user ? (
         <SaleDetailsModal
           sale={dialog.sale}
+          userId={user.id}
           onClose={closeDialog}
           onEdit={() => setDialog({ type: 'edit', sale: dialog.sale })}
+          onSaleReceipt={() => setDialog({ type: 'sale-receipt', sale: dialog.sale })}
+          onPaymentReceipt={(receipt) =>
+            setDialog({ type: 'payment-receipt', sale: dialog.sale, receipt })
+          }
+        />
+      ) : null}
+
+      {dialog.type === 'sale-receipt' && user ? (
+        <SaleReceiptDialog sale={dialog.sale} userId={user.id} onClose={closeDialog} />
+      ) : null}
+
+      {dialog.type === 'payment-receipt' ? (
+        <ReceiptModal
+          receipt={dialog.receipt}
+          onClose={() => setDialog({ type: 'details', sale: dialog.sale })}
         />
       ) : null}
 
@@ -298,12 +320,14 @@ function SalesResults({
   onView,
   onEdit,
   onDelete,
+  onReceipt,
 }: {
   sales: SaleWithCustomer[]
   hasActiveFilters: boolean
   onView: (sale: SaleWithCustomer) => void
   onEdit: (sale: SaleWithCustomer) => void
   onDelete: (sale: SaleWithCustomer) => void
+  onReceipt: (sale: SaleWithCustomer) => void
 }) {
   if (sales.length === 0) {
     return (
@@ -333,6 +357,7 @@ function SalesResults({
             onView={() => onView(sale)}
             onEdit={() => onEdit(sale)}
             onDelete={() => onDelete(sale)}
+            onReceipt={() => onReceipt(sale)}
           />
         ))}
       </div>
@@ -383,6 +408,7 @@ function SalesResults({
                     onView={() => onView(sale)}
                     onEdit={() => onEdit(sale)}
                     onDelete={() => onDelete(sale)}
+                    onReceipt={() => onReceipt(sale)}
                   />
                 </TableCell>
               </TableRow>
@@ -399,11 +425,13 @@ function SaleCard({
   onView,
   onEdit,
   onDelete,
+  onReceipt,
 }: {
   sale: SaleWithCustomer
   onView: () => void
   onEdit: () => void
   onDelete: () => void
+  onReceipt: () => void
 }) {
   const phone = saleCustomerPhone(sale)
 
@@ -444,7 +472,7 @@ function SaleCard({
       </dl>
 
       <div className="mt-4">
-        <SaleActions onView={onView} onEdit={onEdit} onDelete={onDelete} />
+        <SaleActions onView={onView} onEdit={onEdit} onDelete={onDelete} onReceipt={onReceipt} />
       </div>
     </article>
   )
@@ -466,18 +494,23 @@ function SaleActions({
   onView,
   onEdit,
   onDelete,
+  onReceipt,
 }: {
   compact?: boolean
   onView: () => void
   onEdit: () => void
   onDelete: () => void
+  onReceipt: () => void
 }) {
   const size = compact ? 'sm' : 'md'
 
   return (
-    <div className={compact ? 'flex flex-wrap gap-2' : 'grid grid-cols-3 gap-2'}>
+    <div className={compact ? 'flex flex-wrap gap-2' : 'grid grid-cols-2 gap-2'}>
       <Button size={size} variant="secondary" onClick={onView}>
         View
+      </Button>
+      <Button size={size} variant="secondary" onClick={onReceipt}>
+        Receipt
       </Button>
       <Button size={size} variant="secondary" onClick={onEdit}>
         Edit
@@ -502,16 +535,121 @@ function PaymentStatusBadge({ status }: { status: PaymentStatus }) {
   )
 }
 
-function SaleDetailsModal({
+type SalePaymentsState =
+  | { status: 'loading' }
+  | { status: 'error' }
+  | {
+      status: 'ready'
+      /** Debt payments recorded against this sale after it was made. */
+      payments: CustomerPayment[]
+      /** Full payment receipts (grouped across sales), keyed by payment id. */
+      receipts: Map<string, Receipt>
+    }
+
+function useSalePayments(userId: string, sale: SaleWithCustomer, reloadKey = 0): SalePaymentsState {
+  const customerId = sale.customer_id
+  const [state, setState] = useState<SalePaymentsState>(() =>
+    customerId === null
+      ? { status: 'ready', payments: [], receipts: new Map() }
+      : { status: 'loading' },
+  )
+
+  useEffect(() => {
+    if (customerId === null) {
+      return
+    }
+
+    let isCurrent = true
+    setState({ status: 'loading' })
+
+    // Load all of the customer's payments: one payment can be split across several
+    // sales, and its receipt must show the whole payment, not only this sale's share.
+    void listCustomerPayments(userId, customerId)
+      .then((customerPayments) => {
+        if (!isCurrent) {
+          return
+        }
+        const receipts = receiptsByPaymentId(
+          { name: saleCustomerName(sale), phone: saleCustomerPhone(sale) },
+          customerPayments,
+        )
+        setState({
+          status: 'ready',
+          payments: customerPayments.filter((payment) => payment.saleId === sale.id),
+          receipts,
+        })
+      })
+      .catch(() => {
+        if (isCurrent) {
+          setState({ status: 'error' })
+        }
+      })
+
+    return () => {
+      isCurrent = false
+    }
+  }, [customerId, reloadKey, sale, userId])
+
+  return state
+}
+
+function SaleReceiptDialog({
   sale,
+  userId,
   onClose,
-  onEdit,
 }: {
   sale: SaleWithCustomer
+  userId: string
+  onClose: () => void
+}) {
+  const [reloadKey, setReloadKey] = useState(0)
+  const payments = useSalePayments(userId, sale, reloadKey)
+  const receipt = useMemo(
+    () => (payments.status === 'ready' ? receiptFromSale(sale, payments.payments) : null),
+    [payments, sale],
+  )
+
+  if (receipt) {
+    return <ReceiptModal receipt={receipt} onClose={onClose} />
+  }
+
+  return (
+    <Modal open title="Sales receipt" onClose={onClose}>
+      {payments.status === 'error' ? (
+        <div>
+          <p className="text-stone-800" role="alert">
+            Could not prepare the receipt. Try again.
+          </p>
+          <Button className="mt-4" variant="secondary" onClick={() => setReloadKey((key) => key + 1)}>
+            Try again
+          </Button>
+        </div>
+      ) : (
+        <p className="text-stone-600" role="status" aria-live="polite">
+          Preparing receipt...
+        </p>
+      )}
+    </Modal>
+  )
+}
+
+function SaleDetailsModal({
+  sale,
+  userId,
+  onClose,
+  onEdit,
+  onSaleReceipt,
+  onPaymentReceipt,
+}: {
+  sale: SaleWithCustomer
+  userId: string
   onClose: () => void
   onEdit: () => void
+  onSaleReceipt: () => void
+  onPaymentReceipt: (receipt: Receipt) => void
 }) {
   const phone = saleCustomerPhone(sale)
+  const payments = useSalePayments(userId, sale)
 
   return (
     <Modal open title="Sale details" onClose={onClose}>
@@ -543,7 +681,58 @@ function SaleDetailsModal({
           </dd>
         </div>
       </dl>
-      <div className="mt-5">
+
+      {sale.customer_id !== null ? (
+        <>
+          <h3 className="mt-5 text-sm font-semibold text-stone-900">Payments since sale</h3>
+          <div className="mt-2 text-sm">
+            {payments.status === 'loading' ? (
+              <p className="text-stone-600" role="status" aria-live="polite">
+                Loading payments...
+              </p>
+            ) : null}
+            {payments.status === 'error' ? (
+              <p className="text-stone-800" role="alert">
+                Could not load payments for this sale.
+              </p>
+            ) : null}
+            {payments.status === 'ready' && payments.payments.length === 0 ? (
+              <p className="text-stone-600">No payments recorded since the sale.</p>
+            ) : null}
+            {payments.status === 'ready' && payments.payments.length > 0 ? (
+              <ul className="divide-y divide-stone-100">
+                {payments.payments.map((payment) => {
+                  const receipt = payments.receipts.get(payment.id)
+                  return (
+                    <li key={payment.id} className="flex items-center justify-between gap-3 py-2">
+                      <div>
+                        <p className="font-medium tabular-nums text-stone-900">
+                          {formatCedis(payment.amount)}
+                        </p>
+                        <p className="text-stone-500">{formatSaleDate(payment.paymentDate)}</p>
+                      </div>
+                      {receipt ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => onPaymentReceipt(receipt)}
+                        >
+                          Receipt
+                        </Button>
+                      ) : null}
+                    </li>
+                  )
+                })}
+              </ul>
+            ) : null}
+          </div>
+        </>
+      ) : null}
+
+      <div className="mt-5 flex flex-col gap-3 sm:flex-row">
+        <Button className="w-full sm:w-auto" variant="secondary" onClick={onSaleReceipt}>
+          Sales receipt
+        </Button>
         <Button className="w-full sm:w-auto" onClick={onEdit}>
           Edit
         </Button>

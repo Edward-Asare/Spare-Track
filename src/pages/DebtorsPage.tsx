@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { PageHeader } from '../components/PageHeader'
+import { ReceiptModal } from '../components/ReceiptModal'
 import { Button } from '../components/ui/Button'
 import { Card } from '../components/ui/Card'
 import { Input } from '../components/ui/Input'
@@ -32,6 +33,11 @@ import {
   recordCustomerPayment,
   type CustomerPayment,
 } from '../lib/payments'
+import {
+  receiptFromRecordedPayment,
+  receiptsByPaymentId,
+  type Receipt,
+} from '../lib/receipts'
 import { supabase } from '../lib/supabase'
 import type { PaymentStatus } from '../types'
 import { cn } from '../utils/cn'
@@ -61,6 +67,7 @@ export function DebtorsPage() {
   const [state, setState] = useState<LoadState>({ status: 'loading' })
   const [reloadKey, setReloadKey] = useState(0)
   const [selected, setSelected] = useState<Debtor | null>(null)
+  const [receipt, setReceipt] = useState<Receipt | null>(null)
 
   useEffect(() => {
     const timeoutId = window.setTimeout(() => {
@@ -185,14 +192,17 @@ export function DebtorsPage() {
         </div>
       )}
 
-      {selected && user ? (
+      {selected && user && !receipt ? (
         <DebtorDetailsModal
           debtor={selected}
           userId={user.id}
           onClose={() => setSelected(null)}
           onPaymentRecorded={refreshAfterPayment}
+          onShowReceipt={setReceipt}
         />
       ) : null}
+
+      {receipt ? <ReceiptModal receipt={receipt} onClose={() => setReceipt(null)} /> : null}
     </>
   )
 }
@@ -329,16 +339,17 @@ function DebtorDetailsModal({
   userId,
   onClose,
   onPaymentRecorded,
+  onShowReceipt,
 }: {
   debtor: Debtor
   userId: string
   onClose: () => void
   onPaymentRecorded: () => Promise<void>
+  onShowReceipt: (receipt: Receipt) => void
 }) {
   const [values, setValues] = useState<PaymentFormValues>(() => emptyPaymentForm(localISODate()))
   const [fieldErrors, setFieldErrors] = useState<PaymentFormErrors>({})
   const [formError, setFormError] = useState<string | null>(null)
-  const [successMessage, setSuccessMessage] = useState<string | null>(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [history, setHistory] = useState<PaymentHistoryState>({ status: 'loading' })
   const [historyKey, setHistoryKey] = useState(0)
@@ -369,11 +380,25 @@ function DebtorDetailsModal({
     }
   }, [debtor.customerId, historyKey, userId])
 
+  const historyReceipts = useMemo(
+    () =>
+      history.status === 'ready'
+        ? receiptsByPaymentId({ name: debtor.name, phone: debtor.phone }, history.payments)
+        : new Map<string, Receipt>(),
+    [debtor.name, debtor.phone, history],
+  )
+
+  function showHistoryReceipt(paymentId: string) {
+    const receipt = historyReceipts.get(paymentId)
+    if (receipt) {
+      onShowReceipt(receipt)
+    }
+  }
+
   function updateField<K extends keyof PaymentFormValues>(key: K, value: PaymentFormValues[K]) {
     setValues((current) => ({ ...current, [key]: value }))
     setFieldErrors((current) => ({ ...current, [key]: undefined }))
     setFormError(null)
-    setSuccessMessage(null)
   }
 
   function reloadHistory() {
@@ -390,7 +415,6 @@ function DebtorDetailsModal({
     const result = validatePaymentForm(values, debtor.outstanding)
     if (!result.ok) {
       setFieldErrors(result.errors)
-      setSuccessMessage(null)
       const fieldId = firstPaymentFormErrorField(result.errors)
       if (fieldId) {
         document.getElementById(fieldId)?.focus()
@@ -401,7 +425,6 @@ function DebtorDetailsModal({
     submittingRef.current = true
     setIsSubmitting(true)
     setFormError(null)
-    setSuccessMessage(null)
 
     try {
       const recorded = await recordCustomerPayment({
@@ -409,6 +432,11 @@ function DebtorDetailsModal({
         amount: result.draft.amount,
         paymentDate: result.draft.paymentDate,
       })
+      const receipt = receiptFromRecordedPayment(
+        { name: debtor.name, phone: debtor.phone },
+        recorded,
+        result.draft.paymentDate,
+      )
 
       try {
         await onPaymentRecorded()
@@ -422,17 +450,7 @@ function DebtorDetailsModal({
         return
       }
 
-      if (recorded.remainingOutstanding <= 0) {
-        return
-      }
-
-      setValues(emptyPaymentForm(result.draft.paymentDate))
-      setFieldErrors({})
-      setSuccessMessage(
-        `Payment recorded. Outstanding balance is now ${formatCedis(recorded.remainingOutstanding)}.`,
-      )
-      reloadHistory()
-      amountRef.current?.focus()
+      onShowReceipt(receipt)
     } catch (error) {
       setFormError(getPaymentErrorMessage(error))
     } finally {
@@ -494,12 +512,6 @@ function DebtorDetailsModal({
           {formError ? (
             <p className="text-sm text-red-600" role="alert">
               {formError}
-            </p>
-          ) : null}
-
-          {successMessage ? (
-            <p className="text-sm text-emerald-700" role="status">
-              {successMessage}
             </p>
           ) : null}
 
@@ -609,6 +621,14 @@ function DebtorDetailsModal({
                       {formatCedis(payment.amount)}
                     </p>
                   </div>
+                  <Button
+                    className="mt-3 w-full"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => showHistoryReceipt(payment.id)}
+                  >
+                    View receipt
+                  </Button>
                 </article>
               ))}
             </div>
@@ -619,6 +639,9 @@ function DebtorDetailsModal({
                     <TableHeader>Date</TableHeader>
                     <TableHeader>Amount</TableHeader>
                     <TableHeader>Related sale/item</TableHeader>
+                    <TableHeader>
+                      <span className="sr-only">Receipt</span>
+                    </TableHeader>
                   </TableRow>
                 </TableHead>
                 <TableBody>
@@ -632,6 +655,15 @@ function DebtorDetailsModal({
                       </TableCell>
                       <TableCell className="font-medium text-stone-900">
                         {payment.itemName ?? 'Unavailable'}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => showHistoryReceipt(payment.id)}
+                        >
+                          Receipt
+                        </Button>
                       </TableCell>
                     </TableRow>
                   ))}

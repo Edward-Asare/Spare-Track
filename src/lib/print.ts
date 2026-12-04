@@ -1,6 +1,6 @@
-export function printReports(sectionId?: string): void {
+export function printSection(sectionId: string | undefined, title: string): void {
   const previousTitle = document.title
-  document.title = 'SpareTrack Reports'
+  document.title = title
 
   function cleanup() {
     document.body.removeAttribute('data-print-section')
@@ -17,4 +17,8 @@ export function printReports(sectionId?: string): void {
   }
 
   window.print()
+}
+
+export function printReports(sectionId?: string): void {
+  printSection(sectionId, 'SpareTrack Reports')
 }
